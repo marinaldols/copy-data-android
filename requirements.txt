@@ -1,0 +1,4 @@
+# Copy Data Android v2.1 (Async)
+# Utiliza apenas a Biblioteca Padrão do Python (3.11+):
+# tkinter, asyncio, threading, logging, pathlib, shutil, subprocess, unittest.
+# Nenhuma dependência externa via pip é necessária para executar ou testar o projeto.

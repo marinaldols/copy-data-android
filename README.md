@@ -1,0 +1,113 @@
+<p align="center">
+  <img src="assets/copy_data_android.png" alt="Copy Data Android" width="180" />
+</p>
+
+<h1 align="center">Copy Data Android</h1>
+
+<p align="center">
+  Utilitário desktop minimalista em <strong>Python + Tkinter + asyncio</strong> para backup rápido, seguro e auditável de arquivos de dispositivos Android via <strong>ADB (Android Debug Bridge)</strong>.
+</p>
+
+---
+
+## Visão Geral
+
+O **Copy Data Android (v2.1 Async)** automatiza a cópia dos dados do armazenamento interno (`/storage/emulated/0`) de dispositivos Android conectados via USB (ou ADB via Wi-Fi), preservando timestamps originais (`adb pull -a`), validando espaço livre em disco antes da transferência e gerando um relatório consolidado por categoria de mídia ao final.
+
+### Principais Recursos
+
+- **Transferência Assíncrona Controlada:** utiliza `asyncio.TaskGroup` e `asyncio.Semaphore` (`MAX_CONCURRENT_PULLS = 3`) para copiar múltiplas pastas em paralelo sem sobrecarregar a interface ou o barramento USB.
+- **Cancelamento Seguro (Thread-Safe):** o botão **Cancelar** (ou o fechamento da janela) interrompe imediatamente os subprocessos ADB ativos sem travar a interface Tkinter.
+- **Pré-varredura e Auditoria Pós-cópia:** contabiliza imagens, vídeos, documentos e áudios antes e depois da transferência, ignorando pastas restritas do sistema (`Android/data`, `Android/obb`, `Android/obj`), caches/lixeiras (`.thumbnails`, `.trashed`, `.trashed-*`) e o próprio `backup_log.txt`.
+- **Verificação Preventiva de Espaço em Disco:** consulta o uso aproximado no dispositivo (`df -k`) e valida se o destino possui espaço suficiente antes de iniciar a cópia.
+- **Suporte a ADB via USB e Wi-Fi:** sanitiza automaticamente o serial do dispositivo (ex.: `192.168.1.50:5555` → `Backup_192.168.1.50_5555_...`) para evitar falhas de nome de diretório no Windows.
+- **Leitura Robusta de Progresso:** processa saída do `adb pull` em blocos com drenagem paralela de `stderr`, evitando erros de limite de buffer (`LimitOverrunError`) ou deadlocks em pastas extensas.
+- **Interface Bilíngue (i18n):** alternância instantânea entre **Português-BR** e **English-USA**.
+- **Log Dedicado por Execução:** registra início, pastas ignoradas, falhas e resumo final em `backup_log.txt` dentro da pasta do backup.
+- **Zero Dependências Externas:** construído 100% com a biblioteca padrão do Python 3.11+.
+
+---
+
+## Arquitetura do Projeto
+
+```text
+copy-data-android/
+├── assets/
+│   └── copy_data_android.png       # Logotipo e ícone da janela
+├── tests/
+│   ├── __init__.py
+│   └── test_copy_data_android.py   # Testes unitários, assíncronos e smoke test da GUI
+├── adb_service.py                  # Camada assíncrona ADB, concorrência, logs e auditoria
+├── config.py                       # Constantes, localização de recursos/ADB e i18n (PT/EN)
+├── gui.py                          # Interface gráfica Tkinter e ponte com o pipeline asyncio
+├── main.py                         # Ponto de entrada da aplicação
+├── requirements.txt                # Nota sobre uso exclusivo da biblioteca padrão (Python 3.11+)
+├── .gitignore
+└── README.md
+```
+
+### Resumo dos Módulos
+
+| Módulo | Responsabilidade |
+| --- | --- |
+| `main.py` | Inicializa `tk.Tk()`, instancia `BackupApp` e executa o loop principal. |
+| `config.py` | Centraliza extensões monitoradas, pastas ignoradas, `locate_app_icon()`, `locate_adb()` e o dicionário bilíngue `TEXTS`. |
+| `adb_service.py` | Implementa `ADBService`, `FileCounts`, `BackupResult`, `sanitize_serial()` e `check_free_space()`. |
+| `gui.py` | Controla a janela principal (`BackupApp`), janela de progresso, bloqueio de reentrância, troca de idioma e relatório final (`build_report()`). |
+
+---
+
+## Pré-requisitos
+
+1. **Python 3.11 ou superior** (com suporte a `tkinter`, já incluído nos instaladores oficiais de Windows/macOS; no Linux instale `python3-tk` se necessário).
+2. **Android Platform-Tools (`adb`)** disponível no `PATH` do sistema **ou** colocado na raiz da pasta do projeto (`adb.exe` + DLLs no Windows / `adb` no Linux e macOS).
+   - Download oficial: [SDK Platform-Tools (Google Android Developers)](https://developer.android.com/tools/releases/platform-tools)
+3. **Depuração USB ativada** no aparelho Android (*Configurações → Sobre o telefone → Opções do desenvolvedor → Depuração USB*).
+
+---
+
+## Como Executar
+
+```bash
+# 1. Clone o repositório
+git clone https://github.com/marinaldols/copy-data-android.git
+cd copy-data-android
+
+# 2. Execute a aplicação (nenhum pacote pip externo é necessário)
+python main.py
+```
+
+### Passo a passo de uso
+
+1. Conecte **apenas um** celular Android via cabo USB (ou conecte via ADB Wi-Fi).
+2. Autorize a chave de Depuração USB na tela do aparelho.
+3. No **Copy Data Android**, clique em **Pasta** para escolher o diretório de destino.
+4. Clique em **Copiar** e acompanhe o mapeamento e o progresso em tempo real.
+5. Ao final, verifique o resumo por categoria e, se houver alertas, consulte o arquivo `backup_log.txt` dentro da pasta `Backup_<serial>_<AAAAMMDD_HHMMSS>`.
+
+---
+
+## Como Executar os Testes
+
+A suíte automatizada cobre localização do ADB/ícone, paridade de traduções PT/EN, parsing de `adb devices` e `df -k`, exclusão de caches e `backup_log.txt`, leitura em blocos de progresso com `\r`, fluxo completo de backup, cancelamento entre threads e smoke test real da interface Tkinter:
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+---
+
+## Empacotamento Opcional (Executável Windows)
+
+Caso deseje gerar um executável portátil com `PyInstaller`:
+
+```bash
+pip install pyinstaller
+pyinstaller --onefile --windowed --name "Copy Data Android" --add-data "assets/copy_data_android.png;assets" main.py
+```
+
+---
+
+## Autor
+
+Desenvolvido por **Marinaldo Laranjeira de Souza** — [github.com/marinaldols](https://github.com/marinaldols)

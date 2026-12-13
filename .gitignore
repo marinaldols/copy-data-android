@@ -1,0 +1,39 @@
+# Ambientes virtuais e cache Python
+.venv/
+venv/
+.venv-backup-*/
+.venv-falhou-*/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Configurações de IDE e backups locais
+.vscode/
+.idea/
+.backups/
+.env
+.env.*
+
+# Empacotamento (PyInstaller)
+build/
+dist/
+*.spec
+
+# Binários ADB e dados/logs gerados durante o backup
+adb
+adb.exe
+AdbWinApi.dll
+AdbWinUsbApi.dll
+Backup_*/
+backup_log.txt
+*.log
+
+# Arquivos temporários do sistema operacional
+.DS_Store
+Thumbs.db
+desktop.ini
