@@ -5,10 +5,10 @@ import logging
 import re
 import shutil
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path, PurePosixPath
-from typing import Callable
 
 from config import (
     EXT_AUD,
@@ -80,9 +80,6 @@ def check_free_space(dest_root: Path, required_bytes: int) -> tuple[bool, float,
     """Verifica se o disco de destino possui espaço livre suficiente.
 
     Caso ``dest_root`` ainda não exista, consulta o diretório pai existente mais próximo.
-
-    Returns:
-        tuple[bool, float, float]: (tem_espaco, necessario_gb, disponivel_gb).
     """
     probe = dest_root.resolve()
     while not probe.exists() and probe != probe.parent:
@@ -96,9 +93,11 @@ def check_free_space(dest_root: Path, required_bytes: int) -> tuple[bool, float,
 class ADBService:
     """Gerencia comandos ADB assíncronos, cancelamento seguro e concorrência controlada."""
 
-    def __init__(self, adb_path: Path):
+    def __init__(
+        self, adb_path: Path, cancel_event: threading.Event | None = None
+    ):
         self.adb_path = adb_path
-        self._cancel_event = threading.Event()
+        self._cancel_event = cancel_event if cancel_event is not None else threading.Event()
         self._active_procs: set[asyncio.subprocess.Process] = set()
         self._loop: asyncio.AbstractEventLoop | None = None
 
@@ -168,7 +167,9 @@ class ADBService:
 
     async def get_used_storage_bytes(self, serial: str) -> int:
         """Obtém uma estimativa do espaço ocupado na memória interna (em bytes) via df."""
-        rc, out, _ = await self._run_cmd("-s", serial, "shell", "df", "-k", STORAGE_ROOT)
+        rc, out, _ = await self._run_cmd(
+            "-s", serial, "shell", "df", "-k", STORAGE_ROOT
+        )
         if rc != 0:
             return 0
         lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
@@ -223,7 +224,9 @@ class ADBService:
 
     async def _list_dir(self, serial: str, remote_path: str) -> list[str]:
         """Lista os itens de primeiro nível em um diretório remoto do Android."""
-        rc, out, _ = await self._run_cmd("-s", serial, "shell", "ls", "-A1", remote_path)
+        rc, out, _ = await self._run_cmd(
+            "-s", serial, "shell", "ls", "-A1", remote_path
+        )
         if rc != 0:
             return []
         return [
@@ -277,7 +280,6 @@ class ADBService:
                     matches = _PROGRESS_RE.findall(text)
                     if matches and on_item_progress:
                         on_item_progress(int(matches[-1]))
-                    # Mantém apenas os últimos caracteres caso um marcador "[100%]" quebre entre blocos
                     carry = text[-16:]
             finally:
                 stderr_b = await stderr_task
@@ -324,7 +326,9 @@ class ADBService:
     ) -> BackupResult:
         """Executa o fluxo completo: pré-varredura, cópia paralela, log e pós-varredura."""
         self._loop = asyncio.get_running_loop()
-        self._cancel_event.clear()
+
+        if self._cancel_event.is_set():
+            return BackupResult(dest_root, FileCounts(), FileCounts(), canceled=True)
 
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         safe_serial = sanitize_serial(serial)
@@ -335,13 +339,18 @@ class ADBService:
             backup_dir / BACKUP_LOG_FILENAME, f"backup.{safe_serial}.{stamp}"
         )
         try:
-            logger.info("Iniciando backup | Dispositivo: %s | Destino: %s", serial, backup_dir)
+            logger.info(
+                "Iniciando backup | Dispositivo: %s | Destino: %s", serial, backup_dir
+            )
 
             expected = await self.scan_device_files(serial)
             on_scan_done(expected)
             logger.info(
                 "Pré-varredura: img=%d, vid=%d, doc=%d, aud=%d",
-                expected.images, expected.videos, expected.docs, expected.audio,
+                expected.images,
+                expected.videos,
+                expected.docs,
+                expected.audio,
             )
 
             if self._cancel_event.is_set():
@@ -371,7 +380,11 @@ class ADBService:
                             logger.info("Pasta de sistema ignorada: Android/%s", sub)
                         else:
                             tasks_spec.append(
-                                (f"Android/{sub}", f"{STORAGE_ROOT}/Android/{sub}", android_dest)
+                                (
+                                    f"Android/{sub}",
+                                    f"{STORAGE_ROOT}/Android/{sub}",
+                                    android_dest,
+                                )
                             )
                 else:
                     tasks_spec.append((item, f"{STORAGE_ROOT}/{item}", backup_dir))
@@ -388,12 +401,16 @@ class ADBService:
                     if self._cancel_event.is_set():
                         return
                     on_status(label)
-                    ok, err_msg = await self._pull_item(serial, remote, local, on_item_progress)
+                    ok, err_msg = await self._pull_item(
+                        serial, remote, local, on_item_progress
+                    )
                     async with lock:
                         if not ok and not self._cancel_event.is_set():
                             failed_folders.append(label)
                             logger.error(
-                                "Falha ao copiar [%s]: %s", label, err_msg or "Erro desconhecido"
+                                "Falha ao copiar [%s]: %s",
+                                label,
+                                err_msg or "Erro desconhecido",
                             )
                         elif ok:
                             logger.info("Concluído: %s", label)
@@ -407,8 +424,12 @@ class ADBService:
             copied = await asyncio.to_thread(self._count_local_files, backup_dir)
             logger.info(
                 "Finalizado | Copiados: img=%d, vid=%d, doc=%d, aud=%d | Falhas: %d | Cancelado: %s",
-                copied.images, copied.videos, copied.docs, copied.audio,
-                len(failed_folders), self._cancel_event.is_set(),
+                copied.images,
+                copied.videos,
+                copied.docs,
+                copied.audio,
+                len(failed_folders),
+                self._cancel_event.is_set(),
             )
 
             return BackupResult(

@@ -1,13 +1,15 @@
-"""Testes unitários e de integração para o Copy Data Android."""
+"""Testes unitários e de funcionalidade para o Copy Data Android."""
 
 import asyncio
+import io
 import sys
 import tempfile
 import threading
 import tkinter as tk
 import unittest
+import zipfile
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
@@ -24,8 +26,36 @@ from adb_service import (
 from gui import BackupApp
 
 
+def _build_platform_tools_zip(entries: dict[str, bytes]) -> bytes:
+    """Cria um arquivo ZIP em memória simulando o pacote SDK Platform-Tools."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        for name, data in entries.items():
+            zf.writestr(name, data)
+    return buf.getvalue()
+
+
+class _FakeHTTPResponse:
+    """Resposta HTTP em memória para testar leitura em blocos e cancelamento."""
+
+    def __init__(self, payload: bytes, on_read=None):
+        self._buf = io.BytesIO(payload)
+        self._on_read = on_read
+
+    def read(self, size: int = -1) -> bytes:
+        if self._on_read:
+            self._on_read()
+        return self._buf.read(size)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+
 class TestConfig(unittest.TestCase):
-    """Valida dicionários de idioma, ícone e localização do ADB."""
+    """Valida dicionários de idioma, ícone, localização e download atômico do ADB."""
 
     def test_i18n_keys_match_between_pt_and_en(self) -> None:
         self.assertEqual(set(config.TEXTS["pt"].keys()), set(config.TEXTS["en"].keys()))
@@ -36,10 +66,21 @@ class TestConfig(unittest.TestCase):
         assert icon is not None
         self.assertTrue(icon.is_file())
 
-    def test_locate_adb_prefers_local_binary_then_path(self) -> None:
+    def test_locate_adb_priority_bundled_local_and_path(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
             bin_name = "adb.exe" if sys.platform == "win32" else "adb"
+            meipass_dir = tmp_dir / "meipass"
+            meipass_dir.mkdir()
+            bundled_adb = meipass_dir / bin_name
+            bundled_adb.write_text("", encoding="utf-8")
+
+            with (
+                patch.object(sys, "frozen", True, create=True),
+                patch.object(sys, "_MEIPASS", str(meipass_dir), create=True),
+            ):
+                self.assertEqual(config.locate_adb(), bundled_adb)
+
             fake_script = tmp_dir / "config.py"
             fake_adb = tmp_dir / bin_name
             fake_adb.write_text("", encoding="utf-8")
@@ -59,6 +100,65 @@ class TestConfig(unittest.TestCase):
                 patch("config.shutil.which", return_value=None),
             ):
                 self.assertIsNone(config.locate_adb())
+
+    def test_download_and_extract_adb_atomic_success(self) -> None:
+        needed = config.REQUIRED_ADB_FILES[sys.platform]
+        entries = {f"platform-tools/{name}": f"bin-{name}".encode() for name in needed}
+        entries["platform-tools/fastboot.exe"] = b"ignored"
+        entries["platform-tools/"] = b""
+        payload = _build_platform_tools_zip(entries)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp)
+            with patch(
+                "config.urllib.request.urlopen",
+                return_value=_FakeHTTPResponse(payload),
+            ):
+                adb_path = config.download_and_extract_adb(target_dir=dest)
+
+            self.assertTrue(adb_path.is_file())
+            self.assertEqual(
+                {p.name for p in dest.iterdir() if p.is_file()},
+                needed,
+            )
+
+    def test_download_and_extract_adb_cancel_leaves_no_partial_files(self) -> None:
+        needed = config.REQUIRED_ADB_FILES[sys.platform]
+        entries = {f"platform-tools/{name}": b"x" * 1024 for name in needed}
+        payload = _build_platform_tools_zip(entries)
+        cancel_ev = threading.Event()
+        calls = 0
+
+        def cancel_on_first_chunk() -> None:
+            nonlocal calls
+            calls += 1
+            if calls >= 1:
+                cancel_ev.set()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp)
+            with patch(
+                "config.urllib.request.urlopen",
+                return_value=_FakeHTTPResponse(payload, on_read=cancel_on_first_chunk),
+            ):
+                with self.assertRaises(config.DownloadCanceledError):
+                    config.download_and_extract_adb(
+                        target_dir=dest, cancel_event=cancel_ev
+                    )
+
+            self.assertEqual(list(dest.iterdir()), [])
+
+    def test_download_and_extract_adb_incomplete_zip_cleans_up(self) -> None:
+        payload = _build_platform_tools_zip({"platform-tools/README.txt": b"no adb"})
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp)
+            with patch(
+                "config.urllib.request.urlopen",
+                return_value=_FakeHTTPResponse(payload),
+            ):
+                with self.assertRaises(RuntimeError):
+                    config.download_and_extract_adb(target_dir=dest)
+            self.assertEqual(list(dest.iterdir()), [])
 
 
 class TestHelpers(unittest.TestCase):
@@ -141,7 +241,7 @@ class TestADBService(unittest.IsolatedAsyncioTestCase):
             counts = await svc.scan_device_files("SER1")
         self.assertEqual(counts, FileCounts(images=1, videos=1, docs=1, audio=1))
 
-    def test_count_local_files_ignores_caches(self) -> None:
+    def test_count_local_files_ignores_caches_and_backup_log(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "DCIM" / ".thumbnails").mkdir(parents=True)
@@ -149,6 +249,7 @@ class TestADBService(unittest.IsolatedAsyncioTestCase):
             (root / "Documents").mkdir()
             (root / "Music").mkdir()
 
+            (root / "backup_log.txt").write_text("log interno", encoding="utf-8")
             (root / "DCIM" / "foto.jpg").write_bytes(b"img")
             (root / "DCIM" / ".thumbnails" / "thumb.jpg").write_bytes(b"ignored")
             (root / "DCIM" / ".trashed" / "old.mp4").write_bytes(b"ignored")
@@ -159,9 +260,10 @@ class TestADBService(unittest.IsolatedAsyncioTestCase):
             counts = ADBService._count_local_files(root)
             self.assertEqual(counts, FileCounts(images=1, videos=0, docs=1, audio=1))
 
-    async def test_pull_item_handles_large_cr_progress_and_stderr_without_deadlock(self) -> None:
+    async def test_pull_item_handles_large_cr_progress_and_stderr_without_deadlock(
+        self,
+    ) -> None:
         """Garante leitura em blocos sem LimitOverrunError nem deadlock com stderr cheio."""
-        # Simula um binário que emite >90KB de progresso separado apenas por '\r' e stderr em paralelo
         fake_prog = (
             "import sys; "
             "sys.stderr.write('warn\\n' * 4000); sys.stderr.flush(); "
@@ -170,13 +272,16 @@ class TestADBService(unittest.IsolatedAsyncioTestCase):
         )
         svc = ADBService(Path(sys.executable))
         progress_values: list[int] = []
-
         orig_exec = asyncio.create_subprocess_exec
 
         async def redirected_exec(*args, **kwargs):
-            return await orig_exec(sys.executable, "-c", fake_prog, **{k: v for k, v in kwargs.items()})
+            return await orig_exec(
+                sys.executable, "-c", fake_prog, **{k: v for k, v in kwargs.items()}
+            )
 
-        with patch("adb_service.asyncio.create_subprocess_exec", side_effect=redirected_exec):
+        with patch(
+            "adb_service.asyncio.create_subprocess_exec", side_effect=redirected_exec
+        ):
             ok, err = await svc._pull_item(
                 "SER1",
                 "/storage/emulated/0/DCIM",
@@ -219,7 +324,9 @@ class TestADBService(unittest.IsolatedAsyncioTestCase):
             dest_root = Path(tmp)
             with (
                 patch.object(
-                    svc, "scan_device_files", AsyncMock(return_value=FileCounts(images=1, docs=1))
+                    svc,
+                    "scan_device_files",
+                    AsyncMock(return_value=FileCounts(images=1, docs=1)),
                 ),
                 patch.object(svc, "_list_dir", side_effect=fake_list_dir),
                 patch.object(svc, "_pull_item", side_effect=fake_pull),
@@ -236,17 +343,19 @@ class TestADBService(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(res.canceled)
             self.assertIn("Backup_192.168.1.50_5555_", res.backup_dir.name)
             self.assertEqual(res.copied, FileCounts(images=1, docs=1))
-            self.assertEqual(res.ignored_folders, ["Android/data", "Android/obb", "Android/obj"])
+            self.assertEqual(
+                res.ignored_folders, ["Android/data", "Android/obb", "Android/obj"]
+            )
             self.assertEqual(res.failed_folders, ["Android/media"])
             self.assertEqual(overall[-1], 100)
             log_text = (res.backup_dir / "backup_log.txt").read_text(encoding="utf-8")
             self.assertIn("Falha ao copiar [Android/media]: permission denied", log_text)
 
     async def test_cross_thread_cancellation_returns_canceled(self) -> None:
-        svc = ADBService(Path("adb"))
+        shared_cancel = threading.Event()
+        svc = ADBService(Path("adb"), cancel_event=shared_cancel)
 
         async def slow_list_dir(serial: str, remote_path: str) -> list[str]:
-            # Dispara cancelamento a partir de outra thread (como faz o Tkinter)
             t = threading.Thread(target=svc.request_cancel)
             t.start()
             t.join()
@@ -254,7 +363,9 @@ class TestADBService(unittest.IsolatedAsyncioTestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             with (
-                patch.object(svc, "scan_device_files", AsyncMock(return_value=FileCounts())),
+                patch.object(
+                    svc, "scan_device_files", AsyncMock(return_value=FileCounts())
+                ),
                 patch.object(svc, "_list_dir", side_effect=slow_list_dir),
             ):
                 res = await svc.run_backup(
@@ -266,12 +377,15 @@ class TestADBService(unittest.IsolatedAsyncioTestCase):
                     on_overall_progress=lambda _: None,
                 )
             self.assertTrue(res.canceled)
+            self.assertTrue(shared_cancel.is_set())
 
     async def test_empty_root_raises_runtime_error(self) -> None:
         svc = ADBService(Path("adb"))
         with tempfile.TemporaryDirectory() as tmp:
             with (
-                patch.object(svc, "scan_device_files", AsyncMock(return_value=FileCounts())),
+                patch.object(
+                    svc, "scan_device_files", AsyncMock(return_value=FileCounts())
+                ),
                 patch.object(svc, "_list_dir", AsyncMock(return_value=[])),
             ):
                 with self.assertRaisesRegex(RuntimeError, "EMPTY_ROOT"):
@@ -285,8 +399,8 @@ class TestADBService(unittest.IsolatedAsyncioTestCase):
                     )
 
 
-class TestGUISmoke(unittest.TestCase):
-    """Testa inicialização real da interface Tkinter, troca de idioma e relatório."""
+class TestGUIFunctional(unittest.IsolatedAsyncioTestCase):
+    """Testes funcionais da interface Tkinter e do fluxo assíncrono com download do ADB."""
 
     def test_backup_app_init_language_and_report(self) -> None:
         root = tk.Tk()
@@ -302,7 +416,6 @@ class TestGUISmoke(unittest.TestCase):
             self.assertEqual(app.btn_start.cget("text"), "Copy")
 
             app._set_running_state(True)
-            # Idioma não muda enquanto o backup está rodando
             app.change_language("pt")
             self.assertEqual(app.current_lang, "en")
             app._set_running_state(False)
@@ -323,8 +436,82 @@ class TestGUISmoke(unittest.TestCase):
             self.assertIn("Todas as pastas do usuário foram copiadas!", report)
 
             app._on_close()
-            # _safe_ui após destruir a janela não pode levantar exceção
             app._safe_ui(lambda: None)
+        finally:
+            try:
+                root.destroy()
+            except tk.TclError:
+                pass
+
+    async def test_gui_async_flow_auto_downloads_adb_and_handles_errors_and_cancel(
+        self,
+    ) -> None:
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            app = BackupApp(root)
+            app._safe_ui = lambda fn: fn()  # Executa callbacks diretamente no teste
+
+            with tempfile.TemporaryDirectory() as tmp:
+                dest = Path(tmp)
+
+                # 1. Cancelamento durante download do ADB
+                popup1, widgets1 = app._create_progress_popup()
+                with (
+                    patch("gui.locate_adb", return_value=None),
+                    patch(
+                        "gui.download_and_extract_adb",
+                        side_effect=config.DownloadCanceledError("canceled"),
+                    ),
+                ):
+                    await app._async_backup_flow(dest, popup1, widgets1)
+                self.assertEqual(app.lbl_status.cget("text"), config.TEXTS["pt"]["status_canceled"])
+                self.assertFalse(app.is_running)
+
+                # 2. Falha de rede no download do ADB mostra erro específico de download
+                popup2, widgets2 = app._create_progress_popup()
+                with (
+                    patch("gui.locate_adb", return_value=None),
+                    patch(
+                        "gui.download_and_extract_adb",
+                        side_effect=OSError("sem internet"),
+                    ),
+                    patch("gui.messagebox.showerror") as mock_err,
+                ):
+                    await app._async_backup_flow(dest, popup2, widgets2)
+                mock_err.assert_called_once()
+                self.assertIn("Não foi possível baixar o ADB", mock_err.call_args.args[1])
+
+                # 3. Auto-download bem-sucedido seguido de execução de backup simulada
+                popup3, widgets3 = app._create_progress_popup()
+                fake_res = BackupResult(
+                    backup_dir=dest / "Backup_SER1_20261213_140000",
+                    expected=FileCounts(images=3),
+                    copied=FileCounts(images=3),
+                )
+                with (
+                    patch("gui.locate_adb", return_value=None),
+                    patch("gui.download_and_extract_adb", return_value=Path("adb")),
+                    patch.object(
+                        ADBService,
+                        "list_authorized_devices",
+                        AsyncMock(return_value=["SER1"]),
+                    ),
+                    patch.object(
+                        ADBService,
+                        "get_used_storage_bytes",
+                        AsyncMock(return_value=1024),
+                    ),
+                    patch.object(
+                        ADBService,
+                        "run_backup",
+                        AsyncMock(return_value=fake_res),
+                    ),
+                    patch("gui.messagebox.showinfo") as mock_info,
+                ):
+                    await app._async_backup_flow(dest, popup3, widgets3)
+                mock_info.assert_called_once()
+                self.assertEqual(app.lbl_status.cget("text"), config.TEXTS["pt"]["status_done"])
         finally:
             try:
                 root.destroy()

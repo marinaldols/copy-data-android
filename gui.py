@@ -3,12 +3,18 @@
 import asyncio
 import threading
 import tkinter as tk
+from collections.abc import Callable
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
-from typing import Callable
 
 from adb_service import ADBService, BackupResult, FileCounts, check_free_space
-from config import APP_ICON_PATH, TEXTS, locate_adb
+from config import (
+    APP_ICON_PATH,
+    TEXTS,
+    DownloadCanceledError,
+    download_and_extract_adb,
+    locate_adb,
+)
 
 
 class BackupApp:
@@ -21,6 +27,7 @@ class BackupApp:
         self.current_lang = "pt"
         self.is_running = False
         self.adb_service: ADBService | None = None
+        self._cancel_event = threading.Event()
         self.menu_bar: tk.Menu | None = None
         self.menu_principal: tk.Menu | None = None
         self._icon_img: tk.PhotoImage | None = None
@@ -102,20 +109,26 @@ class BackupApp:
             label=self.t["menu_exec"], command=self.start_backup, state=state
         )
         self.menu_principal.add_separator()
-        self.menu_principal.add_command(label=self.t["menu_exit"], command=self._on_close)
+        self.menu_principal.add_command(
+            label=self.t["menu_exit"], command=self._on_close
+        )
         self.menu_bar.add_cascade(label=self.t["menu_main"], menu=self.menu_principal)
 
         menu_inst = tk.Menu(self.menu_bar, tearoff=0)
         menu_inst.add_command(
             label=self.t["menu_how"],
-            command=lambda: messagebox.showinfo(self.t["menu_how"], self.t["inst_text"]),
+            command=lambda: messagebox.showinfo(
+                self.t["menu_how"], self.t["inst_text"]
+            ),
         )
         self.menu_bar.add_cascade(label=self.t["menu_inst"], menu=menu_inst)
 
         menu_ver = tk.Menu(self.menu_bar, tearoff=0)
         menu_ver.add_command(
             label=self.t["menu_info"],
-            command=lambda: messagebox.showinfo(self.t["menu_info"], self.t["ver_text"]),
+            command=lambda: messagebox.showinfo(
+                self.t["menu_info"], self.t["ver_text"]
+            ),
         )
         self.menu_bar.add_cascade(label=self.t["menu_ver"], menu=menu_ver)
 
@@ -165,7 +178,7 @@ class BackupApp:
             pass
 
     def start_backup(self) -> None:
-        """Valida pré-requisitos e inicia o pipeline assíncrono em thread dedicada."""
+        """Valida o destino e inicia o pipeline assíncrono em thread dedicada."""
         if self.is_running:
             return
 
@@ -186,12 +199,8 @@ class BackupApp:
             )
             return
 
-        adb_path = locate_adb()
-        if not adb_path:
-            messagebox.showerror(self.t["msg_err_crit"], self.t["msg_err_adb"])
-            return
-
-        self.adb_service = ADBService(adb_path)
+        self.adb_service = None
+        self._cancel_event.clear()
         self._set_running_state(True)
         self.lbl_status.config(text=self.t["status_reading"], fg="blue")
         self.progress_bar["value"] = 0
@@ -215,27 +224,42 @@ class BackupApp:
         box = tk.Frame(popup, padx=16, pady=12)
         box.pack(fill=tk.BOTH, expand=True)
 
-        lbl_info = tk.Label(box, text=self.t["pop_wait"], font=("Segoe UI", 9, "bold"), fg="blue")
+        lbl_info = tk.Label(
+            box, text=self.t["pop_wait"], font=("Segoe UI", 9, "bold"), fg="blue"
+        )
         lbl_info.pack(pady=(0, 6))
 
         frame_counts = tk.Frame(box)
         frame_counts.pack(fill=tk.X, pady=(0, 6))
 
-        lbl_img = tk.Label(frame_counts, text=self.t["pop_img_calc"], font=("Segoe UI", 8))
+        lbl_img = tk.Label(
+            frame_counts, text=self.t["pop_img_calc"], font=("Segoe UI", 8)
+        )
         lbl_img.pack(anchor="w")
-        lbl_vid = tk.Label(frame_counts, text=self.t["pop_vid_calc"], font=("Segoe UI", 8))
+        lbl_vid = tk.Label(
+            frame_counts, text=self.t["pop_vid_calc"], font=("Segoe UI", 8)
+        )
         lbl_vid.pack(anchor="w")
-        lbl_doc = tk.Label(frame_counts, text=self.t["pop_doc_calc"], font=("Segoe UI", 8))
+        lbl_doc = tk.Label(
+            frame_counts, text=self.t["pop_doc_calc"], font=("Segoe UI", 8)
+        )
         lbl_doc.pack(anchor="w")
-        lbl_aud = tk.Label(frame_counts, text=self.t["pop_aud_calc"], font=("Segoe UI", 8))
+        lbl_aud = tk.Label(
+            frame_counts, text=self.t["pop_aud_calc"], font=("Segoe UI", 8)
+        )
         lbl_aud.pack(anchor="w")
 
         lbl_perc = tk.Label(
-            box, text=self.t["pop_prog_gen"].format(0), font=("Segoe UI", 13, "bold"), fg="green"
+            box,
+            text=self.t["pop_prog_gen"].format(0),
+            font=("Segoe UI", 13, "bold"),
+            fg="green",
         )
         lbl_perc.pack(pady=(2, 8))
 
-        btn_cancel = tk.Button(box, text=self.t["btn_cancel"], command=self._cancel_backup, width=12)
+        btn_cancel = tk.Button(
+            box, text=self.t["btn_cancel"], command=self._cancel_backup, width=12
+        )
         btn_cancel.pack()
 
         popup.update_idletasks()
@@ -250,8 +274,10 @@ class BackupApp:
         return popup, widgets
 
     def _cancel_backup(self) -> None:
+        """Sinaliza cancelamento tanto durante o download do ADB quanto na cópia."""
+        self._cancel_event.set()
+        self.lbl_status.config(text=self.t["status_canceling"], fg="orange")
         if self.adb_service:
-            self.lbl_status.config(text=self.t["status_canceling"], fg="orange")
             self.adb_service.request_cancel()
 
     def _run_async_pipeline(
@@ -262,21 +288,58 @@ class BackupApp:
     async def _async_backup_flow(
         self, dest_path: Path, popup: tk.Toplevel, widgets: dict[str, tk.Label]
     ) -> None:
-        """Orquestra validação de dispositivo, espaço livre e execução do backup."""
-        assert self.adb_service is not None
+        """Orquestra download do ADB (se faltar), validação de dispositivo, espaço e backup."""
         t = self.t
 
         try:
-            devices = await self.adb_service.list_authorized_devices()
-            if self.adb_service.is_canceled:
-                self._safe_ui(
-                    lambda: self._finish_result(
-                        popup, BackupResult(dest_path, FileCounts(), FileCounts(), canceled=True)
+            adb_path = locate_adb()
+            if adb_path is None:
+                def _show_downloading() -> None:
+                    self.lbl_status.config(text=t["status_downloading_adb"], fg="blue")
+                    if popup.winfo_exists():
+                        widgets["info"].config(text=t["status_downloading_adb"], fg="blue")
+
+                self._safe_ui(_show_downloading)
+                try:
+                    adb_path = await asyncio.to_thread(
+                        download_and_extract_adb, None, self._cancel_event
                     )
-                )
+                except DownloadCanceledError:
+                    self._safe_ui(lambda: self._finish_canceled(popup))
+                    return
+                except Exception as dl_exc:
+                    if self._cancel_event.is_set():
+                        self._safe_ui(lambda: self._finish_canceled(popup))
+                        return
+                    dl_msg = t["msg_err_adb_download"].format(dl_exc)
+                    self._safe_ui(
+                        lambda m=dl_msg: self._finish_error(popup, t["msg_err_crit"], m)
+                    )
+                    return
+
+                def _show_mapping() -> None:
+                    self.lbl_status.config(text=t["status_reading"], fg="blue")
+                    if popup.winfo_exists():
+                        widgets["info"].config(text=t["pop_wait"], fg="blue")
+
+                self._safe_ui(_show_mapping)
+
+            if self._cancel_event.is_set():
+                self._safe_ui(lambda: self._finish_canceled(popup))
+                return
+
+            self.adb_service = ADBService(adb_path, cancel_event=self._cancel_event)
+
+            devices = await self.adb_service.list_authorized_devices()
+            if self._cancel_event.is_set():
+                self._safe_ui(lambda: self._finish_canceled(popup))
                 return
             if not devices:
-                self._safe_ui(lambda: self._finish_error(popup, t["msg_err_comm"], t["msg_err_conn"]))
+                self._safe_ui(
+                    lambda: self._finish_error(
+                        popup, t["msg_err_comm"], t["msg_err_conn"]
+                    )
+                )
                 return
             if len(devices) > 1:
                 msg = t["msg_err_multi"].format(", ".join(devices))
@@ -286,11 +349,16 @@ class BackupApp:
             serial = devices[0]
 
             used_bytes = await self.adb_service.get_used_storage_bytes(serial)
+            if self._cancel_event.is_set():
+                self._safe_ui(lambda: self._finish_canceled(popup))
+                return
             if used_bytes > 0:
                 ok_space, req_gb, free_gb = check_free_space(dest_path, used_bytes)
                 if not ok_space:
                     msg = t["msg_err_space"].format(req_gb, free_gb)
-                    self._safe_ui(lambda m=msg: self._finish_error(popup, t["msg_err_crit"], m))
+                    self._safe_ui(
+                        lambda m=msg: self._finish_error(popup, t["msg_err_crit"], m)
+                    )
                     return
 
             def on_scan_done(counts: FileCounts) -> None:
@@ -331,13 +399,12 @@ class BackupApp:
 
             self._safe_ui(lambda r=result: self._finish_result(popup, r))
 
+        except DownloadCanceledError:
+            self._safe_ui(lambda: self._finish_canceled(popup))
+
         except Exception as exc:
-            if self.adb_service.is_canceled:
-                self._safe_ui(
-                    lambda: self._finish_result(
-                        popup, BackupResult(dest_path, FileCounts(), FileCounts(), canceled=True)
-                    )
-                )
+            if self._cancel_event.is_set():
+                self._safe_ui(lambda: self._finish_canceled(popup))
                 return
             detail = t["err_empty"] if str(exc) == "EMPTY_ROOT" else str(exc)
             self._safe_ui(
@@ -346,18 +413,33 @@ class BackupApp:
                 )
             )
 
+    def _finish_canceled(self, popup: tk.Toplevel) -> None:
+        if popup.winfo_exists():
+            popup.destroy()
+        self._set_running_state(False)
+        self.lbl_status.config(text=self.t["status_canceled"], fg="orange")
+
     @staticmethod
     def build_report(t: dict[str, str], res: BackupResult) -> str:
         """Gera o texto do relatório final de backup com percentuais por categoria."""
+
         def pct(copied: int, expected: int) -> int:
             return min(int((copied / expected) * 100), 100) if expected > 0 else 100
 
         report = (
             t["rep_title"]
-            + t["rep_img"].format(res.copied.images, pct(res.copied.images, res.expected.images))
-            + t["rep_vid"].format(res.copied.videos, pct(res.copied.videos, res.expected.videos))
-            + t["rep_doc"].format(res.copied.docs, pct(res.copied.docs, res.expected.docs))
-            + t["rep_aud"].format(res.copied.audio, pct(res.copied.audio, res.expected.audio))
+            + t["rep_img"].format(
+                res.copied.images, pct(res.copied.images, res.expected.images)
+            )
+            + t["rep_vid"].format(
+                res.copied.videos, pct(res.copied.videos, res.expected.videos)
+            )
+            + t["rep_doc"].format(
+                res.copied.docs, pct(res.copied.docs, res.expected.docs)
+            )
+            + t["rep_aud"].format(
+                res.copied.audio, pct(res.copied.audio, res.expected.audio)
+            )
             + t["rep_sep"]
         )
 
@@ -400,7 +482,8 @@ class BackupApp:
         messagebox.showerror(title, message)
 
     def _on_close(self) -> None:
-        """Encerra subprocessos ativos antes de destruir a janela principal."""
+        """Encerra download ou subprocessos ativos antes de destruir a janela principal."""
+        self._cancel_event.set()
         if self.adb_service:
             self.adb_service.request_cancel()
         self.root.destroy()

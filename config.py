@@ -1,15 +1,20 @@
-"""Configurações globais, localização de recursos e dicionário de idiomas (i18n)."""
+"""Configurações globais, localização/download automático do ADB e idiomas (i18n)."""
 
+import io
+import os
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
+import threading
+import urllib.request
+import zipfile
 from pathlib import Path
 
 # Oculta janelas de console ao invocar subprocessos no Windows
 SUBPROCESS_KWARGS: dict[str, int] = (
-    {"creationflags": subprocess.CREATE_NO_WINDOW}
-    if sys.platform == "win32"
-    else {}
+    {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
 )
 
 AUTHOR = "github.com/marinaldols"
@@ -26,6 +31,23 @@ EXT_IMG = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".heic", ".heif", "
 EXT_VID = {".mp4", ".mkv", ".avi", ".mov", ".wmv", ".3gp", ".webm"}
 EXT_DOC = {".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".txt", ".csv"}
 EXT_AUD = {".mp3", ".m4a", ".opus", ".wav", ".aac", ".ogg"}
+
+# Links oficiais do Android SDK Platform-Tools (Google)
+PLATFORM_TOOLS_URLS: dict[str, str] = {
+    "win32": "https://dl.google.com/android/repository/platform-tools-latest-windows.zip",
+    "linux": "https://dl.google.com/android/repository/platform-tools-latest-linux.zip",
+    "darwin": "https://dl.google.com/android/repository/platform-tools-latest-darwin.zip",
+}
+
+REQUIRED_ADB_FILES: dict[str, set[str]] = {
+    "win32": {"adb.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll"},
+    "linux": {"adb"},
+    "darwin": {"adb"},
+}
+
+
+class DownloadCanceledError(Exception):
+    """Exceção interna lançada quando o usuário cancela o download do ADB."""
 
 
 def _get_resource_dir() -> Path:
@@ -48,27 +70,109 @@ def locate_app_icon() -> Path | None:
     return None
 
 
-APP_ICON_PATH = locate_app_icon() or (_get_resource_dir() / "assets" / "copy_data_android.png")
+APP_ICON_PATH = locate_app_icon() or (
+    _get_resource_dir() / "assets" / "copy_data_android.png"
+)
 
 
 def locate_adb() -> Path | None:
-    """Localiza o binário do ADB ao lado do script/executável ou no PATH do sistema.
+    """Localiza o binário do ADB empacotado, na pasta do app ou no PATH do sistema."""
+    bin_name = "adb.exe" if sys.platform == "win32" else "adb"
 
-    Returns:
-        Path | None: Caminho do executável do ADB, ou None se não encontrado.
-    """
+    # 1. Binário embutido via PyInstaller (--add-binary)
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        bundled = Path(sys._MEIPASS) / bin_name
+        if bundled.is_file():
+            return bundled
+
+    # 2. Pasta do script ou do executável
     base_dir = (
         Path(sys.executable).parent
         if getattr(sys, "frozen", False)
         else Path(__file__).resolve().parent
     )
-    bin_name = "adb.exe" if sys.platform == "win32" else "adb"
     local_path = base_dir / bin_name
     if local_path.is_file():
         return local_path
 
+    # 3. Fallback no PATH do sistema
     system_adb = shutil.which("adb")
     return Path(system_adb) if system_adb else None
+
+
+def download_and_extract_adb(
+    target_dir: Path | None = None,
+    cancel_event: threading.Event | None = None,
+) -> Path:
+    """Baixa o SDK Platform-Tools oficial do Google em blocos e extrai apenas os arquivos do ADB.
+
+    A extração ocorre primeiro em diretório temporário e só é movida para o destino
+    quando todos os arquivos obrigatórios estão completos, evitando instalações parciais.
+    """
+    platform = sys.platform
+    url = PLATFORM_TOOLS_URLS.get(platform)
+    if not url:
+        raise RuntimeError(f"Sistema operacional não suportado: {platform}")
+
+    dest_dir = target_dir or (
+        Path(sys.executable).parent
+        if getattr(sys, "frozen", False)
+        else Path(__file__).resolve().parent
+    )
+    dest_dir.mkdir(parents=True, exist_ok=True)
+
+    needed = REQUIRED_ADB_FILES[platform]
+    req = urllib.request.Request(url, headers={"User-Agent": "CopyDataAndroid/2.1"})
+
+    zip_buffer = io.BytesIO()
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        while True:
+            if cancel_event and cancel_event.is_set():
+                raise DownloadCanceledError("Download do ADB cancelado pelo usuário.")
+            chunk = resp.read(65536)
+            if not chunk:
+                break
+            zip_buffer.write(chunk)
+
+    zip_buffer.seek(0)
+    with tempfile.TemporaryDirectory(dir=dest_dir, prefix=".adb_tmp_") as tmp_dir_str:
+        staging_dir = Path(tmp_dir_str)
+        extracted: set[str] = set()
+
+        with zipfile.ZipFile(zip_buffer) as zf:
+            for member in zf.namelist():
+                if cancel_event and cancel_event.is_set():
+                    raise DownloadCanceledError(
+                        "Extração do ADB cancelada pelo usuário."
+                    )
+                if member.endswith("/"):
+                    continue
+                filename = Path(member).name
+                if filename in needed:
+                    staged_path = staging_dir / filename
+                    with zf.open(member) as src, open(staged_path, "wb") as dst:
+                        shutil.copyfileobj(src, dst)
+                    if platform != "win32" and filename == "adb":
+                        staged_path.chmod(staged_path.stat().st_mode | stat.S_IEXEC)
+                    extracted.add(filename)
+
+        missing = needed - extracted
+        if missing:
+            raise RuntimeError(
+                f"Arquivos obrigatórios ausentes no pacote do ADB: {', '.join(sorted(missing))}"
+            )
+
+        if cancel_event and cancel_event.is_set():
+            raise DownloadCanceledError("Extração do ADB cancelada pelo usuário.")
+
+        for filename in sorted(extracted):
+            os.replace(staging_dir / filename, dest_dir / filename)
+
+    bin_name = "adb.exe" if platform == "win32" else "adb"
+    adb_path = dest_dir / bin_name
+    if not adb_path.is_file():
+        raise RuntimeError("Falha ao extrair o executável ADB.")
+    return adb_path
 
 
 TEXTS: dict[str, dict[str, str]] = {
@@ -80,6 +184,7 @@ TEXTS: dict[str, dict[str, str]] = {
         "btn_copy": "Copiar",
         "btn_cancel": "Cancelar",
         "status_wait": "Aguardando conexão...",
+        "status_downloading_adb": "Baixando ADB oficial...",
         "status_canceling": "Cancelando...",
         "status_canceled": "Backup cancelado.",
         "menu_main": "Principal",
@@ -94,7 +199,13 @@ TEXTS: dict[str, dict[str, str]] = {
         "msg_warn_dest": "Indique a pasta de destino.",
         "msg_err_crit": "Erro Crítico",
         "msg_err_adb": "ADB não encontrado na pasta do app nem no PATH.",
-        "msg_err_dest_invalid": "Pasta de destino inválida ou sem permissão de escrita.\n\nDetalhe: {}",
+        "msg_err_adb_download": (
+            "Não foi possível baixar o ADB oficial.\n"
+            "Verifique sua conexão com a internet ou coloque o ADB na pasta do app.\n\nDetalhe: {}"
+        ),
+        "msg_err_dest_invalid": (
+            "Pasta de destino inválida ou sem permissão de escrita.\n\nDetalhe: {}"
+        ),
         "msg_err_comm": "Falha de Comunicação",
         "msg_err_conn": "Nenhum celular autorizado detectado.\nVerifique o cabo e a Depuração USB.",
         "msg_err_multi": "Mais de um dispositivo conectado ({}).\nDeixe apenas um conectado.",
@@ -132,14 +243,14 @@ TEXTS: dict[str, dict[str, str]] = {
         "msg_err_read_txt": "Erro ao ler a estrutura do celular.\n\nDetalhe: ",
         "inst_text": (
             "COMO USAR:\n\n"
-            "1. Conecte apenas um celular via USB.\n"
-            "2. Ative a 'Depuração USB' nas Opções do Desenvolvedor.\n"
-            "3. Escolha a pasta de destino e clique em 'Copiar'.\n"
-            "4. Autorize a conexão na tela do celular."
+            "1. No primeiro uso, mantenha o computador conectado à internet para baixar automaticamente o conector ADB.\n"
+            "2. Conecte apenas um celular ao computador via cabo USB.\n"
+            "3. No celular, ative a 'Depuração USB' nas 'Opções do Desenvolvedor'.\n"
+            "4. Escolha a pasta de destino e clique em 'Copiar'.\n"
+            "5. Autorize a conexão na tela do celular quando solicitado."
         ),
         "ver_text": (
-            f"Copy Data Android\nVersão: 2.1 (Async)\nAno: 2026\n\n"
-            f"Autor: {AUTHOR}"
+            f"Copy Data Android\nVersão: 2.1 (Async)\nAno: 2026\n\nAutor: {AUTHOR}"
         ),
         "sel_dest": "Selecione onde salvar o backup",
     },
@@ -151,6 +262,7 @@ TEXTS: dict[str, dict[str, str]] = {
         "btn_copy": "Copy",
         "btn_cancel": "Cancel",
         "status_wait": "Waiting for connection...",
+        "status_downloading_adb": "Downloading official ADB...",
         "status_canceling": "Canceling...",
         "status_canceled": "Backup canceled.",
         "menu_main": "Main",
@@ -165,7 +277,13 @@ TEXTS: dict[str, dict[str, str]] = {
         "msg_warn_dest": "Please select a destination folder.",
         "msg_err_crit": "Critical Error",
         "msg_err_adb": "ADB not found in the app folder or system PATH.",
-        "msg_err_dest_invalid": "Invalid destination folder or missing write permission.\n\nDetail: {}",
+        "msg_err_adb_download": (
+            "Failed to download official ADB.\n"
+            "Check your internet connection or place ADB in the app folder.\n\nDetail: {}"
+        ),
+        "msg_err_dest_invalid": (
+            "Invalid destination folder or missing write permission.\n\nDetail: {}"
+        ),
         "msg_err_comm": "Communication Failure",
         "msg_err_conn": "No authorized phone detected.\nCheck the cable and USB Debugging.",
         "msg_err_multi": "Multiple devices connected ({}).\nKeep only one connected.",
@@ -203,14 +321,14 @@ TEXTS: dict[str, dict[str, str]] = {
         "msg_err_read_txt": "Failed to read phone structure.\n\nDetail: ",
         "inst_text": (
             "HOW TO USE:\n\n"
-            "1. Connect only one phone via USB.\n"
-            "2. Enable 'USB Debugging' in Developer Options.\n"
-            "3. Choose the destination folder and click 'Copy'.\n"
-            "4. Allow the connection on your phone screen."
+            "1. On first use, keep the computer connected to the internet to automatically download the ADB connector.\n"
+            "2. Connect only one phone to the computer via USB cable.\n"
+            "3. On the phone, enable 'USB Debugging' in 'Developer Options'.\n"
+            "4. Choose the destination folder and click 'Copy'.\n"
+            "5. Allow the connection on your phone screen when prompted."
         ),
         "ver_text": (
-            f"Copy Data Android\nVersion: 2.1 (Async)\nYear: 2026\n\n"
-            f"Author: {AUTHOR}"
+            f"Copy Data Android\nVersion: 2.1 (Async)\nYear: 2026\n\nAuthor: {AUTHOR}"
         ),
         "sel_dest": "Select where to save the backup",
     },

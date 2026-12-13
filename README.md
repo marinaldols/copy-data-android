@@ -16,6 +16,7 @@ O **Copy Data Android (v2.1 Async)** automatiza a cópia dos dados do armazename
 
 ### Principais Recursos
 
+- **Download Automático e Atômico do ADB Oficial:** se o `adb` não for encontrado (nem empacotado via PyInstaller, nem na pasta do app, nem no `PATH`), baixa automaticamente o **Android SDK Platform-Tools** oficial do Google em blocos, extrai apenas os binários necessários de forma atômica (sem deixar arquivos corrompidos em caso de cancelamento ou queda de rede) e permite cancelar a qualquer momento.
 - **Transferência Assíncrona Controlada:** utiliza `asyncio.TaskGroup` e `asyncio.Semaphore` (`MAX_CONCURRENT_PULLS = 3`) para copiar múltiplas pastas em paralelo sem sobrecarregar a interface ou o barramento USB.
 - **Cancelamento Seguro (Thread-Safe):** o botão **Cancelar** (ou o fechamento da janela) interrompe imediatamente os subprocessos ADB ativos sem travar a interface Tkinter.
 - **Pré-varredura e Auditoria Pós-cópia:** contabiliza imagens, vídeos, documentos e áudios antes e depois da transferência, ignorando pastas restritas do sistema (`Android/data`, `Android/obb`, `Android/obj`), caches/lixeiras (`.thumbnails`, `.trashed`, `.trashed-*`) e o próprio `backup_log.txt`.
@@ -51,7 +52,7 @@ copy-data-android/
 | Módulo | Responsabilidade |
 | --- | --- |
 | `main.py` | Inicializa `tk.Tk()`, instancia `BackupApp` e executa o loop principal. |
-| `config.py` | Centraliza extensões monitoradas, pastas ignoradas, `locate_app_icon()`, `locate_adb()` e o dicionário bilíngue `TEXTS`. |
+| `config.py` | Centraliza extensões monitoradas, pastas ignoradas, `locate_app_icon()`, `locate_adb()`, `download_and_extract_adb()` (download/extração atômica com cancelamento) e o dicionário bilíngue `TEXTS`. |
 | `adb_service.py` | Implementa `ADBService`, `FileCounts`, `BackupResult`, `sanitize_serial()` e `check_free_space()`. |
 | `gui.py` | Controla a janela principal (`BackupApp`), janela de progresso, bloqueio de reentrância, troca de idioma e relatório final (`build_report()`). |
 
@@ -60,8 +61,7 @@ copy-data-android/
 ## Pré-requisitos
 
 1. **Python 3.11 ou superior** (com suporte a `tkinter`, já incluído nos instaladores oficiais de Windows/macOS; no Linux instale `python3-tk` se necessário).
-2. **Android Platform-Tools (`adb`)** disponível no `PATH` do sistema **ou** colocado na raiz da pasta do projeto (`adb.exe` + DLLs no Windows / `adb` no Linux e macOS).
-   - Download oficial: [SDK Platform-Tools (Google Android Developers)](https://developer.android.com/tools/releases/platform-tools)
+2. **Conexão com a internet no primeiro uso** (para o download automático do [SDK Platform-Tools oficial do Google](https://developer.android.com/tools/releases/platform-tools)) **ou** `adb` já instalado no `PATH` / na raiz da pasta do projeto (`adb.exe` + `AdbWinApi.dll` + `AdbWinUsbApi.dll` no Windows; `adb` no Linux/macOS).
 3. **Depuração USB ativada** no aparelho Android (*Configurações → Sobre o telefone → Opções do desenvolvedor → Depuração USB*).
 
 ---
@@ -89,7 +89,7 @@ python main.py
 
 ## Como Executar os Testes
 
-A suíte automatizada cobre localização do ADB/ícone, paridade de traduções PT/EN, parsing de `adb devices` e `df -k`, exclusão de caches e `backup_log.txt`, leitura em blocos de progresso com `\r`, fluxo completo de backup, cancelamento entre threads e smoke test real da interface Tkinter:
+A suíte automatizada (`18` testes) cobre localização e download/extração atômica do ADB (incluindo cancelamento e limpeza em pacotes incompletos), ícone, paridade de traduções PT/EN, parsing de `adb devices` e `df -k`, exclusão de caches e `backup_log.txt`, leitura em blocos de progresso com `\r`, fluxo completo de backup, cancelamento entre threads e testes funcionais da interface Tkinter:
 
 ```bash
 python -m unittest discover -s tests -v
