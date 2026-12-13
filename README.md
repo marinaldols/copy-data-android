@@ -66,7 +66,15 @@ copy-data-android/
 
 ---
 
-## Como Executar
+## Download Direto (Windows)
+
+Não quer instalar Python? Baixe o executável portátil pronto para uso (**ícone e ADB já embutidos**, funciona 100% offline):
+
+👉 **[Baixar Copy Data Android.exe (Release v2.1.0)](https://github.com/marinaldols/copy-data-android/releases/latest)**
+
+---
+
+## Como Executar pelo Código-Fonte
 
 ```bash
 # 1. Clone o repositório
@@ -87,7 +95,15 @@ python main.py
 
 ---
 
-## Como Executar os Testes
+## Download Direto (Windows)
+
+Não quer instalar Python? Baixe o executável portátil pronto para uso (**ícone e ADB já embutidos**, funciona 100% offline):
+
+👉 **[Baixar Copy Data Android.exe (Release v2.1.0)](https://github.com/marinaldols/copy-data-android/releases/latest)**
+
+---
+
+## Como Executar pelo Código-Fonte os Testes
 
 A suíte automatizada (`18` testes) cobre localização e download/extração atômica do ADB (incluindo cancelamento e limpeza em pacotes incompletos), ícone, paridade de traduções PT/EN, parsing de `adb devices` e `df -k`, exclusão de caches e `backup_log.txt`, leitura em blocos de progresso com `\r`, fluxo completo de backup, cancelamento entre threads e testes funcionais da interface Tkinter:
 
@@ -99,11 +115,11 @@ python -m unittest discover -s tests -v
 
 ## Empacotamento Opcional (Executável Windows)
 
-Caso deseje gerar um executável portátil com `PyInstaller`:
+Caso deseje gerar um executável portátil com `PyInstaller` (com ícone e ADB embutidos):
 
 ```bash
 pip install pyinstaller
-pyinstaller --onefile --windowed --name "Copy Data Android" --add-data "assets/copy_data_android.png;assets" main.py
+pyinstaller --onefile --windowed --name "Copy Data Android" --icon "copy_data_android.ico" --add-data "assets/copy_data_android.png;assets" --add-binary "adb.exe;." --add-binary "AdbWinApi.dll;." --add-binary "AdbWinUsbApi.dll;." main.py
 ```
 
 ---
